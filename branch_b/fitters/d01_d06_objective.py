@@ -63,17 +63,16 @@ def soft_cardinality_objective_gradient(
     u_values = checked(u_values, positive=False)
     delta_values = checked(delta_values, positive=True)
     u = [[0.0] * n for _ in range(n)]
-    for (i, j), value in zip(pairs, u_values, strict=True):
+    pair_columns = [[None] * n for _ in range(n)]
+    for col, ((i, j), value) in enumerate(zip(pairs, u_values, strict=True)):
         u[i][j] = u[j][i] = value
+        pair_columns[i][j] = pair_columns[j][i] = col
 
     w = sum(masses[i] * masses[j] for i, j in pairs)
     objective_terms = []
     gradient_terms = [[] for _ in pairs]
 
-    def indicator(a, b, i, j):
-        return int(i != j and ((i == a and j == b) or (i == b and j == a)))
-
-    for (i, j), delta in zip(pairs, delta_values, strict=True):
+    for col, ((i, j), delta) in enumerate(zip(pairs, delta_values, strict=True)):
         h = u[i][j]
         scale = masses[i] * masses[j] / (2.0 * delta * w)
         endpoint_terms = []
@@ -82,11 +81,17 @@ def soft_cardinality_objective_gradient(
                 s = _sigmoid(5.0 * (h - u[endpoint][k]))
                 endpoint_terms.append(masses[k] * s)
                 ds = s * (1.0 - s)
-                for col, (a, b) in enumerate(pairs):
-                    gradient_terms[col].append(
-                        scale * 5.0 * masses[k] * ds *
-                        (indicator(a, b, i, j) - indicator(a, b, endpoint, k))
-                    )
+                derivative = scale * 5.0 * masses[k] * ds
+                if not isfinite(derivative):
+                    raise ArithmeticError("non-finite objective or gradient")
+
+                # Only the fitted pair and the endpoint pair can contribute.
+                # The diagonal is fixed, and matching pair columns cancel.
+                endpoint_col = pair_columns[endpoint][k]
+                if endpoint_col != col:
+                    gradient_terms[col].append(derivative)
+                    if endpoint_col is not None:
+                        gradient_terms[endpoint_col].append(-derivative)
         objective_terms.append(scale * fsum(endpoint_terms))
 
     objective = fsum(objective_terms)

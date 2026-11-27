@@ -59,3 +59,14 @@ def test_full_composite_gradient_in_strict_chamber():
 def test_invalid_objective_domain_does_not_choose_failure_code(u, delta, masses):
     with pytest.raises(ValueError):
         soft_cardinality_objective_gradient(u, delta, masses)
+
+
+def test_large_zero_ultrametric_has_uniform_analytic_gradient():
+    n = 64
+    pair_count = n * (n - 1) // 2
+    objective, gradient = soft_cardinality_objective_gradient(
+        (0.0,) * pair_count, (1.0,) * pair_count, (1,) * n,
+    )
+    assert objective == pytest.approx(n / 2)
+    assert len(gradient) == pair_count
+    assert gradient == pytest.approx((5 / (4 * pair_count),) * pair_count)

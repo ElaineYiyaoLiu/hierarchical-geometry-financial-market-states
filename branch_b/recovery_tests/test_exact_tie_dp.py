@@ -167,3 +167,39 @@ def test_multiple_tied_components_exact_oracle():
     assert result.hierarchy_count == trees
     assert result.strict_order_count == strict_orders
     assert all(sum(row) == 1 for row in result.jacobian)
+
+
+def test_independent_tie_blocks_factor_before_the_graph_connects():
+    from math import factorial
+
+    n = 18
+    pairs = tuple(combinations(range(n), 2))
+    bridge_weights = {(a, a + 1): (a + 1) / n for a in range(2, n - 1, 3)}
+    weights = tuple(
+        0.0 if a // 3 == b // 3 else bridge_weights.get((a, b), 1.0)
+        for a, b in pairs
+    )
+    result = exact_average_minmax_jacobian(n, weights)
+
+    triangle_edges = n
+    redundant_edges = len(pairs) - triangle_edges - len(bridge_weights)
+    assert result.hierarchy_count == 3 ** (n // 3)
+    assert result.strict_order_count == factorial(triangle_edges) * factorial(redundant_edges)
+    assert result.jacobian[0][0] == Fraction(2, 3)
+    assert result.jacobian[0][pairs.index((0, 2))] == Fraction(1, 6)
+    assert result.jacobian[0][pairs.index((1, 2))] == Fraction(1, 6)
+    assert all(sum(row) == 1 for row in result.jacobian)
+
+
+def test_parallel_edges_split_credit_equally_between_two_components():
+    n = 12
+    pairs = tuple(combinations(range(n), 2))
+    bridges = {(a, a + 1): (a + 1) / n for a in range(n - 1) if a != 5}
+    weights = tuple(
+        1.0 if a < 6 <= b else bridges.get((a, b), 0.99)
+        for a, b in pairs
+    )
+    result = exact_average_minmax_jacobian(n, weights)
+    row = result.jacobian[pairs.index((0, 11))]
+    assert result.hierarchy_count == 1
+    assert row == tuple(Fraction(1, 36) if a < 6 <= b else Fraction(0) for a, b in pairs)

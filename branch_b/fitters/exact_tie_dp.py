@@ -27,7 +27,7 @@ from typing import Callable, TypeAlias
 Node: TypeAlias = tuple
 Forest: TypeAlias = tuple[Node, ...]
 StateKey: TypeAlias = tuple[int, Forest]
-SparseJacobian: TypeAlias = dict[tuple[int, int], int]
+SparseJacobian: TypeAlias = dict[tuple[int, int, int], int]
 
 
 @dataclass
@@ -144,6 +144,97 @@ def exact_average_minmax_jacobian(
     )
 
 
+def _connected_edge_blocks(edges):
+    """Group a tied level by connectivity of the lower-weight components."""
+    parents = {}
+
+    def root(vertex):
+        parents.setdefault(vertex, vertex)
+        while parents[vertex] != vertex:
+            parents[vertex] = parents[parents[vertex]]
+            vertex = parents[vertex]
+        return vertex
+
+    for _, a, b in edges:
+        parents[root(a)] = root(b)
+    blocks = defaultdict(list)
+    for edge in edges:
+        blocks[root(edge[1])].append(edge)
+    return blocks.values()
+
+
+def _prefix_counts(left, right):
+    counts = [0] * (len(left) + len(right) - 1)
+    for i, a in enumerate(left):
+        for j, b in enumerate(right):
+            counts[i + j] += a * b
+    return counts
+
+
+def _binomial_prefix_counts(size: int) -> list[int]:
+    counts = [1]
+    for used in range(1, size + 1):
+        counts.append(counts[-1] * (size - used + 1) // used)
+    return counts
+
+
+def _solve_tied_block(edges, nodes, check_deadline):
+    """Average exact local derivatives for a connected tied multigraph."""
+    if len(nodes) == 2:
+        # The first parallel edge merges the two components. Each edge is
+        # first in the same number of strict orders.
+        a, b = sorted(nodes)
+        size = len(edges)
+        share = Fraction(1, size)
+        entries = {(a, b, column): share for column, _, _ in edges}
+        return 1, _binomial_prefix_counts(size), entries
+
+    forest: Forest = tuple((0, node) for node in sorted(nodes))
+    states = {(0, forest): _Accumulator(count=1, jacobian_sum={})}
+    prefix_counts = [1]
+    for _ in edges:
+        next_states: dict[StateKey, _Accumulator] = {}
+        for (mask, forest), acc in states.items():
+            check_deadline()
+            for local_index, (column, a, b) in enumerate(edges):
+                bit = 1 << local_index
+                if mask & bit:
+                    continue
+                check_deadline()
+                merged = _merge(forest, a, b)
+                new_forest = forest if merged is None else merged[0]
+                key = (mask | bit, new_forest)
+                target = next_states.get(key)
+                if target is None:
+                    target = _Accumulator(count=0, jacobian_sum={})
+                    next_states[key] = target
+                target.count += acc.count
+                for location, value in acc.jacobian_sum.items():
+                    target.jacobian_sum[location] = (
+                        target.jacobian_sum.get(location, 0) + value
+                    )
+                if merged is not None:
+                    _, left, right = merged
+                    for i in left:
+                        for j in right:
+                            location = (min(i, j), max(i, j), column)
+                            target.jacobian_sum[location] = (
+                                target.jacobian_sum.get(location, 0) + acc.count
+                            )
+        states = next_states
+        prefix_counts.append(len(states))
+
+    hierarchy_count = len(states)
+    jacobian: dict[tuple[int, int, int], Fraction] = defaultdict(Fraction)
+    for (_, forest), acc in states.items():
+        check_deadline()
+        if len(forest) != 1:
+            raise AssertionError("tied block was not connected")
+        for location, value in acc.jacobian_sum.items():
+            jacobian[location] += Fraction(value, acc.count * hierarchy_count)
+    return hierarchy_count, prefix_counts, jacobian
+
+
 def exact_average_minmax_jacobian_sparse(
     n: int,
     edge_weights: tuple[float, ...] | list[float],
@@ -151,20 +242,15 @@ def exact_average_minmax_jacobian_sparse(
     deadline_monotonic: float | None = None,
     clock: Callable[[], float] = monotonic,
 ) -> ExactD04SparseResult:
-    """Compute the exact hierarchy-balanced D04 min-max Jacobian.
+    """Average exactly over labeled hierarchies and their strict orders.
 
-    Input edges are canonical lexicographic pairs from combinations(range(n),2).
-    Each distinct exact edge-weight level is processed separately; the ordering
-    between different weight levels is never permuted.
-
-    The state (processed-edge mask, labeled rooted forest) is sufficient:
-    future Kruskal merges and their Jacobian increments depend only on it.
-    Counts and summed prefix Jacobians of all paths reaching a state may thus
-    be aggregated *without* altering the conditional within-hierarchy average.
-
-    The returned Jacobian contains exact rational entries. The caller is
-    responsible for applying its transpose to the approved smooth J gradient,
-    respecting the method-card failure registry and actual runtime deadline.
+    At each weight level the lower-weight component partition is fixed. A
+    connected block of the quotient graph contributes its own labeled merges.
+    Expanding the quotient leaves recovers a unique hierarchy across levels.
+    Choices in different blocks and levels therefore form a Cartesian product.
+    Interleaving independent blocks or redundant edges multiplies the number
+    of realizations of each local strict ordering by the same factor. Local
+    hierarchy-balanced averages thus give the global average for every pair.
     """
     weights = tuple(edge_weights)
     edges = _check_input(n, weights)
@@ -173,20 +259,18 @@ def exact_average_minmax_jacobian_sparse(
 
     pair_to_row = {pair: index for index, pair in enumerate(edges)}
     levels: dict[float, list[int]] = defaultdict(list)
-    for edge_index, weight in enumerate(weights):
-        levels[weight].append(edge_index)
+    for column, weight in enumerate(weights):
+        levels[weight].append(column)
 
-    initial_forest: Forest = tuple((0, index) for index in range(n))
-    # A completed level always has a zero local mask, because each tied group
-    # receives its own mask and is exhausted before the next group.
-    frontier: dict[Forest, _Accumulator] = {
-        initial_forest: _Accumulator(count=1, jacobian_sum={})
-    }
+    labels = list(range(n))
+    members = {vertex: (vertex,) for vertex in range(n)}
+    hierarchy_count = 1
+    strict_order_count = 1
     maximum_stage_states = 1
     processed_levels = 0
-    connected_order_multiplier = 1
+    entries: dict[tuple[int, int], Fraction] = {}
 
-    def check_deadline() -> None:
+    def check_deadline():
         if deadline_monotonic is not None and clock() >= deadline_monotonic:
             raise ExactD04DeadlineExpired(
                 processed_weight_levels=processed_levels,
@@ -195,122 +279,58 @@ def exact_average_minmax_jacobian_sparse(
 
     check_deadline()
     for level in sorted(levels):
-        tied_indices = levels[level]
-        if len(next(iter(frontier))) == 1:
-            # At each level boundary all forests have the same component
-            # partition. Every ordering of this level leaves a connected
-            # hierarchy and its Jacobian unchanged.
-            size = len(tied_indices)
-            connected_order_multiplier *= factorial(size)
-            maximum_stage_states = max(
-                maximum_stage_states, len(frontier) * comb(size, size // 2)
-            )
-            processed_levels += 1
-            check_deadline()
-            continue
+        check_deadline()
+        columns = levels[level]
+        active = [
+            (column, labels[a], labels[b]) for column in columns
+            for a, b in (edges[column],) if labels[a] != labels[b]
+        ]
+        redundant = len(columns) - len(active)
+        strict_order_count *= factorial(len(columns))
+        previous_hierarchies = hierarchy_count
 
-        if len(tied_indices) == 1:
-            edge_index = tied_indices[0]
-            a, b = edges[edge_index]
-            next_frontier = {}
-            for forest, acc in frontier.items():
+        if not active:
+            peak_prefix_count = comb(redundant, redundant // 2)
+        else:
+            prefix_counts = [1]
+            for block in _connected_edge_blocks(active):
                 check_deadline()
-                merged = _merge(forest, a, b)
-                if merged is not None:
-                    forest, component_a, component_b = merged
-                    for i in component_a:
-                        for j in component_b:
+                nodes = {node for _, a, b in block for node in (a, b)}
+                count, local_counts, jacobian = _solve_tied_block(block, nodes, check_deadline)
+                prefix_counts = _prefix_counts(prefix_counts, local_counts)
+                hierarchy_count *= count
+
+                for (a, b, column), value in jacobian.items():
+                    for i in members[a]:
+                        for j in members[b]:
                             row = pair_to_row[min(i, j), max(i, j)]
-                            acc.jacobian_sum[row, edge_index] = acc.count
-                # The common prior component partition identifies the two
-                # children of this merge, so distinct forests remain distinct.
-                next_frontier[forest] = acc
-            frontier = next_frontier
-            processed_levels += 1
-            check_deadline()
-            continue
+                            entries[row, column] = value
 
-        complete_mask = (1 << len(tied_indices)) - 1
-        states: dict[StateKey, _Accumulator] = {
-            (0, forest): _Accumulator(acc.count, acc.jacobian_sum.copy())
-            for forest, acc in frontier.items()
-        }
-        maximum_stage_states = max(maximum_stage_states, len(states))
+                label = min(nodes)
+                merged = tuple(vertex for node in sorted(nodes) for vertex in members.pop(node))
+                members[label] = merged
+                for vertex in merged:
+                    labels[vertex] = label
 
-        for depth in range(len(tied_indices)):
-            next_states: dict[StateKey, _Accumulator] = {}
-            for (mask, forest), acc in states.items():
-                check_deadline()
-                for local_index, original_edge_index in enumerate(tied_indices):
-                    if mask & (1 << local_index):
-                        continue
-                    check_deadline()
-                    a, b = edges[original_edge_index]
-                    merged = _merge(forest, a, b)
-                    if merged is None:
-                        new_forest = forest
-                        increments: tuple[tuple[int, int], ...] = ()
-                    else:
-                        new_forest, component_a, component_b = merged
-                        increments = tuple(
-                            (pair_to_row[(min(i, j), max(i, j))], original_edge_index)
-                            for i in component_a for j in component_b
-                        )
+            if redundant:
+                prefix_counts = _prefix_counts(
+                    prefix_counts, _binomial_prefix_counts(redundant)
+                )
+            peak_prefix_count = max(prefix_counts)
 
-                    key = (mask | (1 << local_index), new_forest)
-                    target = next_states.get(key)
-                    if target is None:
-                        target = _Accumulator(count=0, jacobian_sum={})
-                        next_states[key] = target
-                    target.count += acc.count
-                    for location, value in acc.jacobian_sum.items():
-                        target.jacobian_sum[location] = (
-                            target.jacobian_sum.get(location, 0) + value
-                        )
-                    for location in increments:
-                        target.jacobian_sum[location] = (
-                            target.jacobian_sum.get(location, 0) + acc.count
-                        )
-            states = next_states
-            maximum_stage_states = max(maximum_stage_states, len(states))
-
-        # Exact mask exhaustion is an invariant, not an early-stop heuristic.
-        if any(mask != complete_mask for mask, _forest in states):
-            raise AssertionError("incomplete tied-edge permutation")
-        frontier = {}
-        for (_mask, forest), acc in states.items():
-            previous = frontier.get(forest)
-            if previous is None:
-                frontier[forest] = acc
-            else:
-                previous.count += acc.count
-                for location, value in acc.jacobian_sum.items():
-                    previous.jacobian_sum[location] = (
-                        previous.jacobian_sum.get(location, 0) + value
-                    )
+        maximum_stage_states = max(
+            maximum_stage_states, previous_hierarchies * peak_prefix_count
+        )
         processed_levels += 1
-        check_deadline()
 
-    # The complete graph is connected; final forest nodes are full labeled trees.
-    if any(len(forest) != 1 for forest in frontier):
+    check_deadline()
+    if len(members) != 1:
         raise AssertionError("complete-graph Kruskal forest was not connected")
-
-    total_hierarchies = len(frontier)
-    if total_hierarchies == 0:
-        raise AssertionError("no realizable strict edge ordering")
-    total_orderings = connected_order_multiplier * sum(acc.count for acc in frontier.values())
-    # Average once within each full hierarchy, then once across hierarchies.
-    entries: dict[tuple[int, int], Fraction] = defaultdict(Fraction)
-    for acc in frontier.values():
-        check_deadline()
-        for location, integer_sum in acc.jacobian_sum.items():
-            entries[location] += Fraction(integer_sum, acc.count * total_hierarchies)
-
     return ExactD04SparseResult(
         pair_count=len(edges),
-        entries=dict(entries),
-        hierarchy_count=total_hierarchies,
-        strict_order_count=total_orderings,
+        entries=entries,
+        hierarchy_count=hierarchy_count,
+        strict_order_count=strict_order_count,
         maximum_stage_states=maximum_stage_states,
         processed_weight_levels=processed_levels,
     )

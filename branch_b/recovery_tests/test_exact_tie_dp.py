@@ -203,3 +203,18 @@ def test_parallel_edges_split_credit_equally_between_two_components():
     row = result.jacobian[pairs.index((0, 11))]
     assert result.hierarchy_count == 1
     assert row == tuple(Fraction(1, 36) if a < 6 <= b else Fraction(0) for a, b in pairs)
+
+
+def test_tied_star_tree_exactly_averages_root_splits():
+    from math import factorial
+
+    n = 12
+    pairs = tuple(combinations(range(n), 2))
+    weights = tuple(0.0 if a == 0 else 1.0 for a, b in pairs)
+    result = exact_average_minmax_jacobian(n, weights)
+
+    assert result.hierarchy_count == factorial(n - 1)
+    assert result.strict_order_count == factorial(n - 1) * factorial(len(pairs) - n + 1)
+    pair = pairs.index((1, 2))
+    assert result.jacobian[pair][:2] == (Fraction(1, 2), Fraction(1, 2))
+    assert sum(result.jacobian[pair]) == 1

@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
 from itertools import combinations
 from math import comb, factorial, isfinite
 from time import monotonic
@@ -178,6 +179,73 @@ def _binomial_prefix_counts(size: int) -> list[int]:
     return counts
 
 
+def _solve_tied_tree(edges, check_deadline):
+    """Use the unique last-edge split of every hierarchy on a tree."""
+    adjacent = defaultdict(int)
+    for index, (_, a, b) in enumerate(edges):
+        adjacent[a] |= 1 << index
+        adjacent[b] |= 1 << index
+
+    def component(mask, vertex):
+        vertices = {vertex}
+        visited = 0
+        pending = [vertex]
+        while pending:
+            available = adjacent[pending.pop()] & mask & ~visited
+            while available:
+                bit = available & -available
+                available ^= bit
+                visited |= bit
+                _, a, b = edges[bit.bit_length() - 1]
+                for node in (a, b):
+                    if node not in vertices:
+                        vertices.add(node)
+                        pending.append(node)
+        return visited, vertices
+
+    @cache
+    def solve(mask):
+        check_deadline()
+        count = 0
+        counts = defaultdict(int)
+        candidates = mask
+        while candidates:
+            bit = candidates & -candidates
+            candidates ^= bit
+            column, a, b = edges[bit.bit_length() - 1]
+            rest = mask ^ bit
+            left_mask, left = component(rest, a)
+            right_mask, right = component(rest, b)
+            left_count, left_entries = solve(left_mask)
+            right_count, right_entries = solve(right_mask)
+            root_count = left_count * right_count
+            count += root_count
+            for pair, value in left_entries.items():
+                counts[pair] += value * right_count
+            for pair, value in right_entries.items():
+                counts[pair] += value * left_count
+            for i in left:
+                for j in right:
+                    counts[min(i, j), max(i, j), column] += root_count
+        return count if mask else 1, counts
+
+    full = (1 << len(edges)) - 1
+    total, entries = solve(full)
+    prefix_counts = [0] * (len(edges) + 1)
+    for mask in range(full + 1):
+        check_deadline()
+        remaining = mask
+        count = 1
+        while remaining:
+            bit = remaining & -remaining
+            _, a, _ = edges[bit.bit_length() - 1]
+            subtree, _ = component(remaining, a)
+            count *= solve(subtree)[0]
+            remaining ^= subtree
+        prefix_counts[mask.bit_count()] += count
+    return total, prefix_counts, {pair: Fraction(value, total) for pair, value in entries.items()}
+
+
 def _solve_tied_block(edges, nodes, check_deadline):
     """Average exact local derivatives for a connected tied multigraph."""
     if len(nodes) == 2:
@@ -188,6 +256,12 @@ def _solve_tied_block(edges, nodes, check_deadline):
         share = Fraction(1, size)
         entries = {(a, b, column): share for column, _, _ in edges}
         return 1, _binomial_prefix_counts(size), entries
+
+    # Connected blocks with one fewer edge than nodes are trees. Keep
+    # exhaustive prefix diagnostics bounded here; larger blocks use the
+    # general exact implementation below.
+    if len(edges) == len(nodes) - 1 and len(edges) <= 15:
+        return _solve_tied_tree(edges, check_deadline)
 
     forest: Forest = tuple((0, node) for node in sorted(nodes))
     states = {(0, forest): _Accumulator(count=1, jacobian_sum={})}

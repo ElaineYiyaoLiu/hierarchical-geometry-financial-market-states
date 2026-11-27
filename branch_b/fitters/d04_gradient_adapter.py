@@ -63,7 +63,7 @@ def exact_d04_weight_gradient(
     Existing ExactD04DeadlineExpired is propagated unchanged.
     """
     result = exact_average_minmax_jacobian_sparse(
-        n, tuple(edge_weights), deadline_monotonic=deadline_monotonic
+        n, tuple(edge_weights), deadline_monotonic=deadline_monotonic, track_prefix_states=False,
     )
     values = tuple(upstream_gradient)
     _validate_upstream(values, result.pair_count)

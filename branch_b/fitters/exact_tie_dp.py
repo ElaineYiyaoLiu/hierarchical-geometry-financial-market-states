@@ -56,14 +56,14 @@ class ExactD04SparseResult:
     entries: dict[tuple[int, int], Fraction]
     hierarchy_count: int
     strict_order_count: int
-    maximum_stage_states: int
+    maximum_stage_states: int | None
     processed_weight_levels: int
 
 
 class ExactD04DeadlineExpired(TimeoutError):
     """Raised ONLY when the supplied actual monotonic deadline has elapsed."""
 
-    def __init__(self, *, processed_weight_levels: int, maximum_stage_states: int):
+    def __init__(self, *, processed_weight_levels: int, maximum_stage_states: int | None):
         self.processed_weight_levels = processed_weight_levels
         self.maximum_stage_states = maximum_stage_states
         super().__init__("exact D04 computation reached the actual monotonic deadline")
@@ -179,74 +179,95 @@ def _binomial_prefix_counts(size: int) -> list[int]:
     return counts
 
 
-def _solve_tied_tree(edges, check_deadline):
-    """Use the unique last-edge split of every hierarchy on a tree."""
+def _solve_tied_tree(edges, check_deadline, *, track_prefix_states):
+    """Count hierarchies first and propagate their weights without subtree Jacobians."""
     adjacent = defaultdict(int)
     for index, (_, a, b) in enumerate(edges):
         adjacent[a] |= 1 << index
         adjacent[b] |= 1 << index
 
     def component(mask, vertex):
-        vertices = {vertex}
         visited = 0
         pending = [vertex]
         while pending:
-            available = adjacent[pending.pop()] & mask & ~visited
+            node = pending.pop()
+            available = adjacent[node] & mask & ~visited
             while available:
                 bit = available & -available
                 available ^= bit
                 visited |= bit
                 _, a, b = edges[bit.bit_length() - 1]
-                for node in (a, b):
-                    if node not in vertices:
-                        vertices.add(node)
-                        pending.append(node)
-        return visited, vertices
+                pending.append(b if node == a else a)
+        return visited
 
-    @cache
-    def solve(mask):
-        check_deadline()
-        count = 0
-        counts = defaultdict(int)
+    full = (1 << len(edges)) - 1
+    left_sides = [
+        component(full ^ (1 << index), a)
+        for index, (_, a, _) in enumerate(edges)
+    ]
+    by_size = [[] for _ in range(len(edges) + 1)]
+
+    def splits(mask):
         candidates = mask
         while candidates:
             bit = candidates & -candidates
             candidates ^= bit
-            column, a, b = edges[bit.bit_length() - 1]
-            rest = mask ^ bit
-            left_mask, left = component(rest, a)
-            right_mask, right = component(rest, b)
-            left_count, left_entries = solve(left_mask)
-            right_count, right_entries = solve(right_mask)
-            root_count = left_count * right_count
-            count += root_count
-            for pair, value in left_entries.items():
-                counts[pair] += value * right_count
-            for pair, value in right_entries.items():
-                counts[pair] += value * left_count
-            for i in left:
-                for j in right:
-                    counts[min(i, j), max(i, j), column] += root_count
-        return count if mask else 1, counts
+            index = bit.bit_length() - 1
+            left = mask & left_sides[index]
+            yield index, left, mask ^ bit ^ left
 
-    full = (1 << len(edges)) - 1
-    total, entries = solve(full)
-    prefix_counts = [0] * (len(edges) + 1)
-    for mask in range(full + 1):
+    @cache
+    def count(mask):
+        if not mask:
+            return 1
         check_deadline()
-        remaining = mask
-        count = 1
-        while remaining:
-            bit = remaining & -remaining
-            _, a, _ = edges[bit.bit_length() - 1]
-            subtree, _ = component(remaining, a)
-            count *= solve(subtree)[0]
-            remaining ^= subtree
-        prefix_counts[mask.bit_count()] += count
+        by_size[mask.bit_count()].append(mask)
+        return sum(count(left) * count(right) for _, left, right in splits(mask))
+
+    total = count(full)
+    # Outside counts describe how many hierarchies can surround this subtree.
+    # A choice of its last edge combines its outside count with its two
+    # subtree counts, giving the exact number of times that edge dominates
+    # every pair separated by the split.
+    outside = {full: 1}
+    entries = defaultdict(int)
+    for level in reversed(by_size[1:]):
+        for mask in level:
+            check_deadline()
+            context = outside.pop(mask)
+            for index, left, right in splits(mask):
+                left_count, right_count = count(left), count(right)
+                if left:
+                    outside[left] = outside.get(left, 0) + context * right_count
+                if right:
+                    outside[right] = outside.get(right, 0) + context * left_count
+
+                column, a, b = edges[index]
+                left_nodes = [node for node, incident in adjacent.items() if node == a or incident & left]
+                right_nodes = [node for node, incident in adjacent.items() if node == b or incident & right]
+                contribution = context * left_count * right_count
+                for i in left_nodes:
+                    for j in right_nodes:
+                        entries[min(i, j), max(i, j), column] += contribution
+
+    prefix_counts = None
+    if track_prefix_states:
+        prefix_counts = [0] * (len(edges) + 1)
+        for mask in range(full + 1):
+            check_deadline()
+            remaining = mask
+            forest_count = 1
+            while remaining:
+                bit = remaining & -remaining
+                _, a, _ = edges[bit.bit_length() - 1]
+                subtree = component(remaining, a)
+                forest_count *= count(subtree)
+                remaining ^= subtree
+            prefix_counts[mask.bit_count()] += forest_count
     return total, prefix_counts, {pair: Fraction(value, total) for pair, value in entries.items()}
 
 
-def _solve_tied_block(edges, nodes, check_deadline):
+def _solve_tied_block(edges, nodes, check_deadline, *, track_prefix_states):
     """Average exact local derivatives for a connected tied multigraph."""
     if len(nodes) == 2:
         # The first parallel edge merges the two components. Each edge is
@@ -255,17 +276,15 @@ def _solve_tied_block(edges, nodes, check_deadline):
         size = len(edges)
         share = Fraction(1, size)
         entries = {(a, b, column): share for column, _, _ in edges}
-        return 1, _binomial_prefix_counts(size), entries
+        prefixes = _binomial_prefix_counts(size) if track_prefix_states else None
+        return 1, prefixes, entries
 
-    # Connected blocks with one fewer edge than nodes are trees. Keep
-    # exhaustive prefix diagnostics bounded here; larger blocks use the
-    # general exact implementation below.
-    if len(edges) == len(nodes) - 1 and len(edges) <= 15:
-        return _solve_tied_tree(edges, check_deadline)
+    if len(edges) == len(nodes) - 1:
+        return _solve_tied_tree(edges, check_deadline, track_prefix_states=track_prefix_states)
 
     forest: Forest = tuple((0, node) for node in sorted(nodes))
     states = {(0, forest): _Accumulator(count=1, jacobian_sum={})}
-    prefix_counts = [1]
+    prefix_counts = [1] if track_prefix_states else None
     for _ in edges:
         next_states: dict[StateKey, _Accumulator] = {}
         for (mask, forest), acc in states.items():
@@ -296,7 +315,8 @@ def _solve_tied_block(edges, nodes, check_deadline):
                                 target.jacobian_sum.get(location, 0) + acc.count
                             )
         states = next_states
-        prefix_counts.append(len(states))
+        if prefix_counts is not None:
+            prefix_counts.append(len(states))
 
     hierarchy_count = len(states)
     jacobian: dict[tuple[int, int, int], Fraction] = defaultdict(Fraction)
@@ -315,6 +335,7 @@ def exact_average_minmax_jacobian_sparse(
     *,
     deadline_monotonic: float | None = None,
     clock: Callable[[], float] = monotonic,
+    track_prefix_states: bool = True,
 ) -> ExactD04SparseResult:
     """Average exactly over labeled hierarchies and their strict orders.
 
@@ -325,6 +346,7 @@ def exact_average_minmax_jacobian_sparse(
     Interleaving independent blocks or redundant edges multiplies the number
     of realizations of each local strict ordering by the same factor. Local
     hierarchy-balanced averages thus give the global average for every pair.
+    Fitting can omit the logical prefix-state count without changing the result.
     """
     weights = tuple(edge_weights)
     edges = _check_input(n, weights)
@@ -340,7 +362,7 @@ def exact_average_minmax_jacobian_sparse(
     members = {vertex: (vertex,) for vertex in range(n)}
     hierarchy_count = 1
     strict_order_count = 1
-    maximum_stage_states = 1
+    maximum_stage_states = 1 if track_prefix_states else None
     processed_levels = 0
     entries: dict[tuple[int, int], Fraction] = {}
 
@@ -364,14 +386,18 @@ def exact_average_minmax_jacobian_sparse(
         previous_hierarchies = hierarchy_count
 
         if not active:
-            peak_prefix_count = comb(redundant, redundant // 2)
+            if track_prefix_states:
+                peak_prefix_count = comb(redundant, redundant // 2)
         else:
             prefix_counts = [1]
             for block in _connected_edge_blocks(active):
                 check_deadline()
                 nodes = {node for _, a, b in block for node in (a, b)}
-                count, local_counts, jacobian = _solve_tied_block(block, nodes, check_deadline)
-                prefix_counts = _prefix_counts(prefix_counts, local_counts)
+                count, local_counts, jacobian = _solve_tied_block(
+                    block, nodes, check_deadline, track_prefix_states=track_prefix_states,
+                )
+                if local_counts is not None:
+                    prefix_counts = _prefix_counts(prefix_counts, local_counts)
                 hierarchy_count *= count
 
                 for (a, b, column), value in jacobian.items():
@@ -386,15 +412,17 @@ def exact_average_minmax_jacobian_sparse(
                 for vertex in merged:
                     labels[vertex] = label
 
-            if redundant:
+            if track_prefix_states and redundant:
                 prefix_counts = _prefix_counts(
                     prefix_counts, _binomial_prefix_counts(redundant)
                 )
-            peak_prefix_count = max(prefix_counts)
+            if track_prefix_states:
+                peak_prefix_count = max(prefix_counts)
 
-        maximum_stage_states = max(
-            maximum_stage_states, previous_hierarchies * peak_prefix_count
-        )
+        if maximum_stage_states is not None:
+            maximum_stage_states = max(
+                maximum_stage_states, previous_hierarchies * peak_prefix_count
+            )
         processed_levels += 1
 
     check_deadline()

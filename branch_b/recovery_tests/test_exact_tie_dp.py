@@ -218,3 +218,24 @@ def test_tied_star_tree_exactly_averages_root_splits():
     pair = pairs.index((1, 2))
     assert result.jacobian[pair][:2] == (Fraction(1, 2), Fraction(1, 2))
     assert sum(result.jacobian[pair]) == 1
+
+
+def test_long_tied_path_counts_root_splits_without_prefix_diagnostics():
+    from math import comb
+    from branch_b.fitters.exact_tie_dp import exact_average_minmax_jacobian_sparse
+
+    def catalan(k):
+        return comb(2 * k, k) // (k + 1)
+
+    n = 21
+    pairs = tuple(combinations(range(n), 2))
+    weights = tuple(0.0 if b == a + 1 else 1.0 for a, b in pairs)
+    result = exact_average_minmax_jacobian_sparse(n, weights, track_prefix_states=False)
+    row = pairs.index((0, n - 1))
+    assert result.hierarchy_count == catalan(n - 1)
+    assert result.maximum_stage_states is None
+    assert tuple(result.entries.get((row, column), Fraction()) for column in range(len(pairs))) == tuple(
+        Fraction(catalan(a) * catalan(n - 2 - a), catalan(n - 1))
+        if b == a + 1 else Fraction()
+        for a, b in pairs
+    )

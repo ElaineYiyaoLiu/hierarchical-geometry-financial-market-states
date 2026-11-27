@@ -288,42 +288,47 @@ def _solve_tree_spines(edges, check_deadline):
         right_lengths, right_ranks = right
         lengths = defaultdict(int)
         ranks = {v: defaultdict(int) for v in (*left_ranks, *right_ranks)}
-        for p, left_count in left_lengths.items():
-            for q, right_count in right_lengths.items():
-                check_deadline()
-                for i in range(p + 1):
-                    for j in range(q + 1):
-                        a, b = p - i, q - j
-                        length = i + 1 + a + b
-                        orders = shuffle(a, b)
-                        lengths[length] += left_count * right_count * orders
-                        for node, histogram in left_ranks.items():
-                            target = ranks[node]
-                            for r in range(p + 1):
-                                count = histogram.get((p, r), 0)
-                                if not count:
-                                    continue
-                                count *= right_count
-                                if r <= i:
-                                    target[length, r] += count * orders
-                                else:
-                                    # k right-chain ancestors precede the marked left ancestor.
-                                    for k in range(b + 1):
-                                        ways = shuffle(r - i - 1, k) * shuffle(p - r, b - k)
-                                        target[length, r + 1 + k] += count * ways
-                        for node, histogram in right_ranks.items():
-                            target = ranks[node]
-                            for r in range(q + 1):
-                                count = histogram.get((q, r), 0)
-                                if not count:
-                                    continue
-                                count *= left_count
-                                if r <= j:
-                                    target[length, i + 1] += count * orders
-                                else:
-                                    for k in range(a + 1):
-                                        ways = shuffle(r - j - 1, k) * shuffle(q - r, a - k)
-                                        target[length, i + 1 + r - j + k] += count * ways
+        # With b right ancestors above the joining edge, the resulting
+        # chain length is p+1+b. Sum over the left insertion position by
+        # the hockey-stick identity instead of visiting each shuffle.
+        right_cumulative = {}
+        cumulative = 0
+        for b in range(max(right_lengths), -1, -1):
+            cumulative += right_lengths.get(b, 0)
+            right_cumulative[b] = cumulative
+
+        for p, count in left_lengths.items():
+            check_deadline()
+            for b, right_count in right_cumulative.items():
+                lengths[p + 1 + b] += count * right_count * shuffle(p, b + 1)
+        for node, histogram in left_ranks.items():
+            check_deadline()
+            target = ranks[node]
+            for (p, rank), count in histogram.items():
+                for b, right_count in right_cumulative.items():
+                    scale = count * right_count
+                    length = p + 1 + b
+                    target[length, rank] += scale * shuffle(p - rank, b + 1)
+                    if rank:
+                        for k in range(b + 1):
+                            ways = comb(rank + k, k + 1) * shuffle(p - rank, b - k)
+                            target[length, rank + 1 + k] += scale * ways
+        for node, histogram in right_ranks.items():
+            check_deadline()
+            target = ranks[node]
+            for (q, rank), count in histogram.items():
+                for p, left_count in left_lengths.items():
+                    scale = count * left_count
+                    for b in range(q + 1):
+                        length = p + 1 + b
+                        offset = rank - (q - b)
+                        if offset <= 0:
+                            for i in range(p + 1):
+                                target[length, i + 1] += scale * shuffle(p - i, b)
+                        else:
+                            for t in range(p + 1):
+                                ways = shuffle(offset, t) * shuffle(q - rank, p - t)
+                                target[length, 1 + offset + t] += scale * ways
         return lengths, ranks
 
     @cache

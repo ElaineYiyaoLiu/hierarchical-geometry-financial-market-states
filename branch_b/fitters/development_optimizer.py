@@ -52,11 +52,11 @@ def run_development_optimizer(
     input_dissimilarity_pairs: Sequence[float],
     multiplicities: Sequence[int],
     *,
-    deadline_monotonic: float,
+    deadline_monotonic: float | None,
 ) -> DevelopmentOptimizerResult:
     """Optimize from Delta using approved components, until convergence/cap/deadline.
 
-    The caller provides an actual monotonic deadline. Expiry outside D04 raises
+    The caller may supply a monotonic deadline for development runs. Expiry outside D04 raises
     DevelopmentOptimizerDeadlineExpired; D04 expiry keeps its own exception. No approximate
     D04 fallback, early state-count guard, best-so-far replacement, or
     iteration-count override is introduced.
@@ -64,9 +64,11 @@ def run_development_optimizer(
     The project-facing failure mapper must later distinguish numerical errors,
     D04 deadline expiry, and cap exhaustion.
     """
-    if isinstance(deadline_monotonic, bool) or not isinstance(
-        deadline_monotonic, (int, float)
-    ) or not isfinite(deadline_monotonic):
+    if deadline_monotonic is not None and (
+        isinstance(deadline_monotonic, bool)
+        or not isinstance(deadline_monotonic, (int, float))
+        or not isfinite(deadline_monotonic)
+    ):
         raise ValueError("a finite monotonic deadline is required")
     started = monotonic()
     masses = tuple(multiplicities)
@@ -92,7 +94,7 @@ def run_development_optimizer(
     changes: list[float] = []
 
     def check_deadline() -> None:
-        if monotonic() >= deadline_monotonic:
+        if deadline_monotonic is not None and monotonic() >= deadline_monotonic:
             raise DevelopmentOptimizerDeadlineExpired(
                 "optimizer reached the actual monotonic deadline outside D04"
             )

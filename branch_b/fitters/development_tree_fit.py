@@ -70,7 +70,7 @@ def run_checked_development_tree_fit(
     multiplicities,
     *,
     original_sample_order: list[str],
-    deadline_monotonic: float,
+    deadline_monotonic: float | None,
 ) -> FitResult:
     """Exercise the standalone optimizer and serialize only its converged result."""
     order = checked_sample_order(original_sample_order)

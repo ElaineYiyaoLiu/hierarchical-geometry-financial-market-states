@@ -239,3 +239,15 @@ def test_long_tied_path_counts_root_splits_without_prefix_diagnostics():
         if b == a + 1 else Fraction()
         for a, b in pairs
     )
+
+
+def test_tied_tree_ancestor_counts_match_shape_oracle():
+    from branch_b.fitters.exact_tie_dp import _solve_tied_tree, _solve_tree_spines
+
+    edges = [(0, 0, 1), (1, 1, 2), (2, 1, 3), (3, 3, 4), (4, 3, 5)]
+    def no_deadline():
+        pass
+
+    assert _solve_tree_spines(edges, no_deadline) == _solve_tied_tree(
+        edges, no_deadline, track_prefix_states=False
+    )

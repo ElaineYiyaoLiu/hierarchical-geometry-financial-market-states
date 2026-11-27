@@ -1,6 +1,6 @@
 """Development-only D06 multiplicity-aware optimizer-to-tree fitter.
 
-For synthetic integration under Python 3.14. A caller supplies an absolute
+For synthetic integration under Python 3.14. A caller may supply an absolute
 monotonic deadline; this class never selects a timeout duration or invokes
 production GradientDescentUltrametricFitter.fit. No scientific failure mapping,
 pilot approval, or frozen tree-height convention is implied.
@@ -24,14 +24,16 @@ class D06DevelopmentFitter:
 
     fitter_id = "development_d06_gradient_descent_not_scientific"
 
-    def __init__(self, *, deadline_monotonic: float):
-        if (
+    def __init__(self, *, deadline_monotonic: float | None):
+        if deadline_monotonic is not None and (
             isinstance(deadline_monotonic, bool)
             or not isinstance(deadline_monotonic, (int, float))
             or not isfinite(deadline_monotonic)
         ):
             raise ValueError("an actual finite monotonic deadline is required")
-        self.deadline_monotonic = float(deadline_monotonic)
+        self.deadline_monotonic = (
+            None if deadline_monotonic is None else float(deadline_monotonic)
+        )
 
     def fit_with_original_multiplicities(
         self,

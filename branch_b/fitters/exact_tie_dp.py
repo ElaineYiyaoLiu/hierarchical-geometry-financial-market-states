@@ -267,6 +267,105 @@ def _solve_tied_tree(edges, check_deadline, *, track_prefix_states):
     return total, prefix_counts, {pair: Fraction(value, total) for pair, value in entries.items()}
 
 
+def _solve_tree_spines(edges, check_deadline):
+    """Count edge credits using endpoint-to-root ancestor chains."""
+    neighbors = defaultdict(list)
+    for _, a, b in edges:
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+
+    @cache
+    def shuffle(a, b):
+        return comb(a + b, a)
+
+    @cache
+    def join_count(a, b):
+        # Sum interleavings over every possible insertion point in both chains.
+        return comb(a + b + 2, a + 1) - 1
+
+    def merge(left, right):
+        left_lengths, left_ranks = left
+        right_lengths, right_ranks = right
+        lengths = defaultdict(int)
+        ranks = {v: defaultdict(int) for v in (*left_ranks, *right_ranks)}
+        for p, left_count in left_lengths.items():
+            for q, right_count in right_lengths.items():
+                check_deadline()
+                for i in range(p + 1):
+                    for j in range(q + 1):
+                        a, b = p - i, q - j
+                        length = i + 1 + a + b
+                        orders = shuffle(a, b)
+                        lengths[length] += left_count * right_count * orders
+                        for node, histogram in left_ranks.items():
+                            target = ranks[node]
+                            for r in range(p + 1):
+                                count = histogram.get((p, r), 0)
+                                if not count:
+                                    continue
+                                count *= right_count
+                                if r <= i:
+                                    target[length, r] += count * orders
+                                else:
+                                    # k right-chain ancestors precede the marked left ancestor.
+                                    for k in range(b + 1):
+                                        ways = shuffle(r - i - 1, k) * shuffle(p - r, b - k)
+                                        target[length, r + 1 + k] += count * ways
+                        for node, histogram in right_ranks.items():
+                            target = ranks[node]
+                            for r in range(q + 1):
+                                count = histogram.get((q, r), 0)
+                                if not count:
+                                    continue
+                                count *= left_count
+                                if r <= j:
+                                    target[length, i + 1] += count * orders
+                                else:
+                                    for k in range(a + 1):
+                                        ways = shuffle(r - j - 1, k) * shuffle(q - r, a - k)
+                                        target[length, i + 1 + r - j + k] += count * ways
+        return lengths, ranks
+
+    @cache
+    def side(node, parent):
+        result = ({0: 1}, {node: {(0, 0): 1}})
+        children = [side(child, node) for child in neighbors[node] if child != parent]
+        for child in sorted(children, key=lambda item: -len(item[1])):
+            result = merge(result, child)
+        return result
+
+    @cache
+    def tails(node, parent):
+        lengths, ranks = side(node, parent)
+        counts = {}
+        for vertex, histogram in ranks.items():
+            remaining = defaultdict(int)
+            for (length, rank), count in histogram.items():
+                remaining[length - rank] += count
+            counts[vertex] = remaining
+        return lengths, counts
+
+    entries = {}
+    total = None
+    for column, a, b in edges:
+        check_deadline()
+        left_lengths, left = tails(a, b)
+        right_lengths, right = tails(b, a)
+        if total is None:
+            total = sum(
+                x * y * join_count(p, q)
+                for p, x in left_lengths.items() for q, y in right_lengths.items()
+            )
+        for i, left_counts in left.items():
+            for j, right_counts in right.items():
+                count = sum(
+                    x * y * join_count(p, q)
+                    for p, x in left_counts.items() for q, y in right_counts.items()
+                )
+                entries[min(i, j), max(i, j), column] = Fraction(count, total)
+    return total, None, entries
+
+
 def _solve_tied_block(edges, nodes, check_deadline, *, track_prefix_states):
     """Average exact local derivatives for a connected tied multigraph."""
     if len(nodes) == 2:
@@ -280,6 +379,8 @@ def _solve_tied_block(edges, nodes, check_deadline, *, track_prefix_states):
         return 1, prefixes, entries
 
     if len(edges) == len(nodes) - 1:
+        if not track_prefix_states and len(edges) > 15:
+            return _solve_tree_spines(edges, check_deadline)
         return _solve_tied_tree(edges, check_deadline, track_prefix_states=track_prefix_states)
 
     forest: Forest = tuple((0, node) for node in sorted(nodes))

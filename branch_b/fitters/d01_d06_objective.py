@@ -12,6 +12,8 @@ from math import exp, fsum, isfinite
 from numbers import Integral, Real
 from typing import Sequence
 
+import numpy as np
+
 
 def _sigmoid(x: float) -> float:
     if x >= 0:
@@ -62,6 +64,27 @@ def soft_cardinality_objective_gradient(
 
     u_values = checked(u_values, positive=False)
     delta_values = checked(delta_values, positive=True)
+    if (
+        32 <= n <= 256
+        and all(type(mass) is int and mass <= 1_000_000 for mass in masses)
+        and min(delta_values) >= 1e-12
+        and max(delta_values) <= 1.0
+    ):
+        heights = tuple(sorted({0.0, *u_values}))
+        if len(heights) <= n:
+            return _bounded_ultrametric_gradient(
+                u_values, delta_values, masses, pairs, heights
+            )
+    return _scalar_gradient(u_values, delta_values, masses, pairs)
+
+
+def _scalar_gradient(
+    u_values: tuple[float, ...],
+    delta_values: tuple[float, ...],
+    masses: tuple[int, ...],
+    pairs: tuple[tuple[int, int], ...],
+) -> tuple[float, tuple[float, ...]]:
+    n = len(masses)
     u = [[0.0] * n for _ in range(n)]
     pair_columns = [[None] * n for _ in range(n)]
     for col, ((i, j), value) in enumerate(zip(pairs, u_values, strict=True)):
@@ -99,3 +122,57 @@ def soft_cardinality_objective_gradient(
     if not isfinite(objective) or any(not isfinite(x) for x in gradient):
         raise ArithmeticError("non-finite objective or gradient")
     return objective, gradient
+
+
+def _bounded_ultrametric_gradient(
+    u_values: tuple[float, ...],
+    delta_values: tuple[float, ...],
+    masses: tuple[int, ...],
+    pairs: tuple[tuple[int, int], ...],
+    heights: tuple[float, ...],
+) -> tuple[float, tuple[float, ...]]:
+    """Batch bounded arithmetic and retain the scalar sigmoid and fsum."""
+    n = len(masses)
+    rank = {height: index for index, height in enumerate(heights)}
+    ranks = np.fromiter((rank[value] for value in u_values), dtype=np.intp)
+    first, second = np.asarray(pairs, dtype=np.intp).T
+    columns = np.full((n, n), -1, dtype=np.intp)
+    columns[first, second] = columns[second, first] = np.arange(len(pairs))
+    row_ranks = np.zeros((n, n), dtype=np.intp)
+    row_ranks[first, second] = row_ranks[second, first] = ranks
+
+    sigmoid = np.asarray([
+        [_sigmoid(5.0 * (h - other)) for other in heights] for h in heights
+    ])
+    slope = sigmoid * (1.0 - sigmoid)
+    weight = sum(masses[i] * masses[j] for i, j in pairs)
+    scale = np.asarray([
+        masses[i] * masses[j] / (2.0 * delta * weight)
+        for (i, j), delta in zip(pairs, delta_values, strict=True)
+    ])
+    mass = np.asarray(masses, dtype=np.float64)
+    # Each derivative is indexed by source pair, endpoint side, and mass row.
+    derivatives = np.empty((len(pairs), 2, n))
+    objective_terms = []
+    for start in range(0, len(pairs), 256):
+        sl = slice(start, start + 256)
+        endpoints = np.stack((first[sl], second[sl]), axis=1)
+        comparisons = row_ranks[endpoints]
+        pair_ranks = ranks[sl, None, None]
+        cardinality = sigmoid[pair_ranks, comparisons] * mass
+        for coefficient, row in zip(scale[sl], cardinality, strict=True):
+            objective_terms.append(float(coefficient) * fsum(row.T.ravel().tolist()))
+        derivatives[sl] = (
+            ((scale[sl, None, None] * 5.0) * mass) * slope[pair_ranks, comparisons]
+        )
+
+    gradient = []
+    vertices = np.arange(n)
+    for pair_col, (i, j) in enumerate(pairs):
+        positive = derivatives[pair_col].copy()
+        positive[0, j] = positive[1, i] = 0.0
+        other = vertices[(vertices != i) & (vertices != j)]
+        at_i = derivatives[columns[i, other], (other < i).astype(np.intp), j]
+        at_j = derivatives[columns[j, other], (other < j).astype(np.intp), i]
+        gradient.append(fsum(positive.ravel().tolist() + (-at_i).tolist() + (-at_j).tolist()))
+    return fsum(objective_terms), tuple(gradient)

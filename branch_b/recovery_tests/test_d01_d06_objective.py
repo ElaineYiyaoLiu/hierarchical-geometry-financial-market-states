@@ -2,7 +2,7 @@
 
 import pytest
 
-from branch_b.fitters.d01_d06_objective import soft_cardinality_objective_gradient
+from branch_b.fitters.d01_d06_objective import _scalar_gradient, soft_cardinality_objective_gradient
 from branch_b.fitters.d04_gradient_adapter import exact_d04_weight_gradient
 from branch_b.recovery_tests.test_week9_objective_reference import (
     _closure, _objective, _smooth_gradient,
@@ -70,3 +70,16 @@ def test_large_zero_ultrametric_has_uniform_analytic_gradient():
     assert objective == pytest.approx(n / 2)
     assert len(gradient) == pair_count
     assert gradient == pytest.approx((5 / (4 * pair_count),) * pair_count)
+
+
+def test_batched_objective_matches_scalar_for_weighted_ultrametric():
+    n = 32
+    pairs = tuple((i, j) for i in range(n) for j in range(i + 1, n))
+    heights = tuple((i % 7 + 1) / 8 for i in range(n - 1))
+    u = tuple(max(heights[i:j]) for i, j in pairs)
+    delta = tuple(((2 * i + j) % 11 + 1) / 12 for i, j in pairs)
+    masses = tuple(i % 5 + 1 for i in range(n))
+
+    assert soft_cardinality_objective_gradient(u, delta, masses) == _scalar_gradient(
+        u, delta, masses, pairs
+    )

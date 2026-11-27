@@ -18,7 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
-from math import isfinite
+from math import comb, factorial, isfinite
 from time import monotonic
 from typing import Callable, TypeAlias
 
@@ -41,6 +41,18 @@ class ExactD04Result:
     """All rows/columns use lexicographic canonical pairs (i,j), i<j."""
 
     jacobian: tuple[tuple[Fraction, ...], ...]
+    hierarchy_count: int
+    strict_order_count: int
+    maximum_stage_states: int
+    processed_weight_levels: int
+
+
+@dataclass(frozen=True)
+class ExactD04SparseResult:
+    """Nonzero rational Jacobian entries and complete exact-order accounting."""
+
+    pair_count: int
+    entries: dict[tuple[int, int], Fraction]
     hierarchy_count: int
     strict_order_count: int
     maximum_stage_states: int
@@ -108,6 +120,37 @@ def exact_average_minmax_jacobian(
     deadline_monotonic: float | None = None,
     clock: Callable[[], float] = monotonic,
 ) -> ExactD04Result:
+    """Materialize the exact canonical Jacobian for diagnostics and references."""
+    result = exact_average_minmax_jacobian_sparse(
+        n, edge_weights, deadline_monotonic=deadline_monotonic, clock=clock,
+    )
+    zero = Fraction(0)
+    rows = []
+    for row in range(result.pair_count):
+        if deadline_monotonic is not None and clock() >= deadline_monotonic:
+            raise ExactD04DeadlineExpired(
+                processed_weight_levels=result.processed_weight_levels,
+                maximum_stage_states=result.maximum_stage_states,
+            )
+        rows.append(tuple(
+            result.entries.get((row, col), zero) for col in range(result.pair_count)
+        ))
+    return ExactD04Result(
+        jacobian=tuple(rows),
+        hierarchy_count=result.hierarchy_count,
+        strict_order_count=result.strict_order_count,
+        maximum_stage_states=result.maximum_stage_states,
+        processed_weight_levels=result.processed_weight_levels,
+    )
+
+
+def exact_average_minmax_jacobian_sparse(
+    n: int,
+    edge_weights: tuple[float, ...] | list[float],
+    *,
+    deadline_monotonic: float | None = None,
+    clock: Callable[[], float] = monotonic,
+) -> ExactD04SparseResult:
     """Compute the exact hierarchy-balanced D04 min-max Jacobian.
 
     Input edges are canonical lexicographic pairs from combinations(range(n),2).
@@ -141,6 +184,7 @@ def exact_average_minmax_jacobian(
     }
     maximum_stage_states = 1
     processed_levels = 0
+    connected_order_multiplier = 1
 
     def check_deadline() -> None:
         if deadline_monotonic is not None and clock() >= deadline_monotonic:
@@ -152,6 +196,40 @@ def exact_average_minmax_jacobian(
     check_deadline()
     for level in sorted(levels):
         tied_indices = levels[level]
+        if len(next(iter(frontier))) == 1:
+            # At each level boundary all forests have the same component
+            # partition. Every ordering of this level leaves a connected
+            # hierarchy and its Jacobian unchanged.
+            size = len(tied_indices)
+            connected_order_multiplier *= factorial(size)
+            maximum_stage_states = max(
+                maximum_stage_states, len(frontier) * comb(size, size // 2)
+            )
+            processed_levels += 1
+            check_deadline()
+            continue
+
+        if len(tied_indices) == 1:
+            edge_index = tied_indices[0]
+            a, b = edges[edge_index]
+            next_frontier = {}
+            for forest, acc in frontier.items():
+                check_deadline()
+                merged = _merge(forest, a, b)
+                if merged is not None:
+                    forest, component_a, component_b = merged
+                    for i in component_a:
+                        for j in component_b:
+                            row = pair_to_row[min(i, j), max(i, j)]
+                            acc.jacobian_sum[row, edge_index] = acc.count
+                # The common prior component partition identifies the two
+                # children of this merge, so distinct forests remain distinct.
+                next_frontier[forest] = acc
+            frontier = next_frontier
+            processed_levels += 1
+            check_deadline()
+            continue
+
         complete_mask = (1 << len(tied_indices)) - 1
         states: dict[StateKey, _Accumulator] = {
             (0, forest): _Accumulator(acc.count, acc.jacobian_sum.copy())
@@ -220,19 +298,17 @@ def exact_average_minmax_jacobian(
     total_hierarchies = len(frontier)
     if total_hierarchies == 0:
         raise AssertionError("no realizable strict edge ordering")
-    total_orderings = sum(acc.count for acc in frontier.values())
-    m = len(edges)
+    total_orderings = connected_order_multiplier * sum(acc.count for acc in frontier.values())
     # Average once within each full hierarchy, then once across hierarchies.
-    result = [[Fraction(0) for _ in range(m)] for _ in range(m)]
+    entries: dict[tuple[int, int], Fraction] = defaultdict(Fraction)
     for acc in frontier.values():
         check_deadline()
-        for (row, col), integer_sum in acc.jacobian_sum.items():
-            result[row][col] += Fraction(
-                integer_sum, acc.count * total_hierarchies
-            )
+        for location, integer_sum in acc.jacobian_sum.items():
+            entries[location] += Fraction(integer_sum, acc.count * total_hierarchies)
 
-    return ExactD04Result(
-        jacobian=tuple(tuple(row) for row in result),
+    return ExactD04SparseResult(
+        pair_count=len(edges),
+        entries=dict(entries),
         hierarchy_count=total_hierarchies,
         strict_order_count=total_orderings,
         maximum_stage_states=maximum_stage_states,

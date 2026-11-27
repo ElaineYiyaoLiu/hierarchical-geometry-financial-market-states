@@ -13,8 +13,20 @@ from typing import Sequence
 
 from branch_b.fitters.exact_tie_dp import (
     ExactD04Result,
-    exact_average_minmax_jacobian,
+    exact_average_minmax_jacobian_sparse,
 )
+
+
+def _validate_upstream(values: tuple[float, ...], m: int) -> None:
+    if len(values) != m:
+        raise ValueError("upstream gradient length does not match D04 Jacobian")
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not isfinite(value)
+        for value in values
+    ):
+        raise ValueError("upstream gradient must contain finite real numbers")
 
 
 def apply_d04_jacobian_transpose(
@@ -29,15 +41,7 @@ def apply_d04_jacobian_transpose(
     jacobian = jacobian_result.jacobian
     m = len(jacobian)
     values = tuple(upstream_gradient)
-    if len(values) != m:
-        raise ValueError("upstream gradient length does not match D04 Jacobian")
-    if any(
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not isfinite(value)
-        for value in values
-    ):
-        raise ValueError("upstream gradient must contain finite real numbers")
+    _validate_upstream(values, m)
     if any(len(row) != m for row in jacobian):
         raise ValueError("D04 Jacobian must be square")
 
@@ -58,7 +62,12 @@ def exact_d04_weight_gradient(
 
     Existing ExactD04DeadlineExpired is propagated unchanged.
     """
-    result = exact_average_minmax_jacobian(
+    result = exact_average_minmax_jacobian_sparse(
         n, tuple(edge_weights), deadline_monotonic=deadline_monotonic
     )
-    return apply_d04_jacobian_transpose(result, upstream_gradient)
+    values = tuple(upstream_gradient)
+    _validate_upstream(values, result.pair_count)
+    terms: list[list[float]] = [[] for _ in range(result.pair_count)]
+    for (row, col), value in sorted(result.entries.items()):
+        terms[col].append(float(value) * values[row])
+    return tuple(fsum(column) for column in terms)

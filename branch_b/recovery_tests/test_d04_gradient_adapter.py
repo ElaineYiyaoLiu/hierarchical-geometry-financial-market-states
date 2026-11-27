@@ -60,3 +60,11 @@ def test_deadline_propagates_without_remapping():
         exact_d04_weight_gradient(
             3, (0.5,) * 3, (1.0,) * 3, deadline_monotonic=0.0
         )
+
+
+def test_large_chain_with_redundant_ties_contracts_without_dense_jacobian():
+    n = 128
+    pairs = tuple(combinations(range(n), 2))
+    weights = tuple((a + 1) / n if b == a + 1 else 1.0 for a, b in pairs)
+    expected = tuple(float(a + 1) if b == a + 1 else 0.0 for a, b in pairs)
+    assert exact_d04_weight_gradient(n, weights, (1.0,) * len(pairs)) == expected

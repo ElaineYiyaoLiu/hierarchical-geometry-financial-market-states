@@ -36,11 +36,12 @@ def test_full_1000_completed_updates_produce_iteration_cap(monkeypatch):
         # First call is J0. Subsequent completed-update objectives alternate
         # between 1 and 2 so the five-small-change stopping rule never fires.
         calls["objective"] += 1
-        value = 1.0 if ((calls["objective"] - 1) // 2) % 2 == 0 else 2.0
-        return value, (0.0,)
+        value = 1.0 if calls["objective"] % 2 else 2.0
+        return value, (float(calls["objective"]),)
 
     def zero_gradient(n, weights, upstream, *, deadline_monotonic):
         calls["gradient"] += 1
+        assert upstream == (float(calls["gradient"]),)
         return (0.0,)
 
     monkeypatch.setattr(
@@ -56,7 +57,7 @@ def test_full_1000_completed_updates_produce_iteration_cap(monkeypatch):
     assert result.completed_updates == 1000
     assert len(result.objective_history) == 1001
     assert len(result.relative_change_history) == 1000
-    assert calls == {"objective": 2001, "gradient": 1000}
+    assert calls == {"objective": 1001, "gradient": 1000}
     assert result.weights == (0.8,)
     assert set(result.objective_history) == {1.0, 2.0}
     assert all(change > 1e-6 for change in result.relative_change_history)

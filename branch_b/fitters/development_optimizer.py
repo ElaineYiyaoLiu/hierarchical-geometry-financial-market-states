@@ -85,7 +85,7 @@ def run_development_optimizer(
     weights = np.asarray(delta, dtype=np.float64).copy()
     # Preflight the multiplicities and objective domain even if deadline expired.
     ultrametric = _ultrametric_vector(n, weights)
-    initial, _ = soft_cardinality_objective_gradient(ultrametric, delta, masses)
+    initial, upstream = soft_cardinality_objective_gradient(ultrametric, delta, masses)
     progress = initialize_d05(initial)
     states = initialize_amsgrad(weights)
     objectives = [initial]
@@ -99,10 +99,6 @@ def run_development_optimizer(
 
     while progress.completed_updates < D05_MAX_COMPLETED_UPDATES:
         check_deadline()
-        ultrametric = _ultrametric_vector(n, weights)
-        _, upstream = soft_cardinality_objective_gradient(
-            ultrametric, delta, masses
-        )
         gradient = exact_d04_weight_gradient(
             n, tuple(float(w) for w in weights), upstream,
             deadline_monotonic=deadline_monotonic,
@@ -112,7 +108,7 @@ def run_development_optimizer(
             weights, gradient, states
         )
         next_ultrametric = _ultrametric_vector(n, next_weights)
-        current, _ = soft_cardinality_objective_gradient(
+        current, next_upstream = soft_cardinality_objective_gradient(
             next_ultrametric, delta, masses
         )
         # The approved deadline is checked before accepting this completed
@@ -121,6 +117,7 @@ def run_development_optimizer(
         # Count only completed projected steps with a finite evaluated J.
         update = record_completed_d05_update(progress, current)
         weights, states, progress = next_weights, next_states, update.progress
+        upstream = next_upstream
         objectives.append(current)
         changes.append(update.relative_change)
         if update.outcome != "CONTINUE":

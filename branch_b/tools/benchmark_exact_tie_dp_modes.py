@@ -3,21 +3,28 @@
 Uses constant synthetic weights, not experimental-bank inputs.  The --seconds
 argument controls only this development run, never the scientific fitter timeout.
 Every case runs in an independent Python 3.14 process.
+Use --jobs to run independent cases concurrently and --checkpoint-dir to
+retain verified case results across invocations on persistent storage.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import errno
+from functools import partial
 import hashlib
 from importlib import metadata
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import subprocess
 import sys
-from time import monotonic
+from tempfile import NamedTemporaryFile
+from time import monotonic, sleep
 import tracemalloc
 
 
@@ -197,6 +204,103 @@ def measure(n, seconds, *, tracing):
     }
 
 
+def record_digest(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def load_checkpoint(path, identity):
+    try:
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        record = envelope["record"]
+        if envelope["identity"] == identity and envelope["sha256"] == record_digest(record):
+            return record
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
+def save_checkpoint(path, identity, record):
+    envelope = {"identity": identity, "sha256": record_digest(record), "record": record}
+    handle = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    )
+    temporary_path = Path(handle.name)
+    try:
+        with handle:
+            json.dump(envelope, handle, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def run_case(n, *, args, source):
+    identity = {
+        "provenance": source,
+        "case": {"vertices": n, "budget_seconds": args.seconds,
+                 "tracemalloc_enabled": args.tracemalloc},
+    }
+    # Python build is a tuple in memory and a list in JSON.
+    identity = json.loads(json.dumps(identity))
+    checkpoint = None
+    if args.checkpoint_dir is not None:
+        checkpoint = args.checkpoint_dir / f"{n}-{record_digest(identity)}.json"
+        saved = load_checkpoint(checkpoint, identity)
+        if saved is not None:
+            return saved
+
+    command = [
+        sys.executable, "-B", "-m",
+        "branch_b.tools.benchmark_exact_tie_dp_modes",
+        "--worker", "--vertices", str(n), "--seconds", str(args.seconds),
+    ]
+    if args.tracemalloc:
+        command.append("--tracemalloc")
+
+    interruptions = []
+    for attempt in range(args.retries + 1):
+        try:
+            child = subprocess.run(
+                command, text=True, capture_output=True, timeout=args.seconds + 30
+            )
+        except subprocess.TimeoutExpired:
+            interruptions.append({"status": "WORKER_WATCHDOG"})
+        except OSError as exc:
+            interruptions.append({"status": "WORKER_START_ERROR", "errno": exc.errno})
+            if exc.errno not in {errno.EAGAIN, errno.EINTR}:
+                break
+        else:
+            try:
+                record = json.loads(child.stdout)
+                status = record["case"]["status"]
+                valid_statuses = {"COMPLETED", "TIMEOUT", "EARLY_DEADLINE_ERROR",
+                                  "MEMORY_ERROR", "ERROR"}
+                if status not in valid_statuses or child.returncode != int(status != "COMPLETED"):
+                    raise ValueError("unexpected worker status")
+            except (ValueError, KeyError, TypeError):
+                interruptions.append({"status": "WORKER_ERROR", "returncode": child.returncode})
+                # A positive exit with no valid result is a process or configuration
+                # error. SIGKILL can indicate memory exhaustion. Keep its exit code.
+                break
+            if interruptions:
+                record["worker_interruptions"] = interruptions
+            if checkpoint is not None:
+                save_checkpoint(checkpoint, identity, record)
+            return record
+        if attempt < args.retries:
+            sleep(min(2 ** attempt, 8))
+
+    return {
+        "schema_version": 2,
+        "scope": "development-only synthetic D04 benchmark",
+        "provenance": source,
+        "case": {**identity["case"], **interruptions[-1]},
+        "worker_interruptions": interruptions,
+    }
+
+
 def main(argv=None):
     require_python314()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -204,6 +308,10 @@ def main(argv=None):
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--tracemalloc", action="store_true",
                         help="enable Python allocation tracing (off by default)")
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--checkpoint-dir", type=Path)
+    parser.add_argument("--retries", type=int, default=1,
+                        help="additional attempts after a transient worker interruption")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -213,6 +321,10 @@ def main(argv=None):
         parser.error("seconds must be finite and positive")
     if args.worker and len(args.vertices) != 1:
         parser.error("worker accepts exactly one vertex count")
+    if args.jobs < 1 or args.retries < 0:
+        parser.error("jobs must be positive and retries must be nonnegative")
+    if args.checkpoint_dir is not None and len(set(args.vertices)) != len(args.vertices):
+        parser.error("checkpointed vertex counts must be unique")
 
     if args.worker:
         record = {
@@ -230,32 +342,22 @@ def main(argv=None):
         print(json.dumps(record, allow_nan=False))
         return 0 if record["case"]["status"] == "COMPLETED" else 1
 
+    if args.checkpoint_dir is not None:
+        args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    run = partial(run_case, args=args, source=provenance())
     failed = False
-    for n in args.vertices:
-        command = [
-            sys.executable, "-B", "-m",
-            "branch_b.tools.benchmark_exact_tie_dp_modes",
-            "--worker", "--vertices", str(n), "--seconds", str(args.seconds),
-        ]
-        if args.tracemalloc:
-            command.append("--tracemalloc")
-        child = subprocess.run(command, text=True, capture_output=True)
-        try:
-            record = json.loads(child.stdout)
-        except json.JSONDecodeError:
-            record = {
-                "schema_version": 2,
-                "scope": "development-only synthetic D04 benchmark",
-                "case": {
-                    "vertices": n, "budget_seconds": args.seconds,
-                    "tracemalloc_enabled": args.tracemalloc,
-                    "status": "WORKER_ERROR",
-                    "returncode": child.returncode,
-                },
-                "diagnostic": "worker did not produce a valid JSON record",
-            }
-        failed |= record["case"]["status"] != "COMPLETED"
-        print(json.dumps(record, allow_nan=False), flush=True)
+    if args.jobs == 1:
+        for record in map(run, args.vertices):
+            failed |= record["case"]["status"] != "COMPLETED"
+            print(json.dumps(record, allow_nan=False), flush=True)
+    else:
+        with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            futures = [executor.submit(run, n) for n in args.vertices]
+            for future in as_completed(futures):
+                record = future.result()
+                failed |= record["case"]["status"] != "COMPLETED"
+                print(json.dumps(record, allow_nan=False), flush=True)
     return int(failed)
 
 
